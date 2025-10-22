@@ -1,0 +1,24 @@
+{
+  "$schema": "https://modelcontextprotocol.io/schemas/mcp-config.schema.json",
+  "version": 1,
+  "mcpServers": {
+    "project-docs": {
+      "metadata": {
+        "title": "Project Docs MCP",
+        "description": "Provides project rules, overview, and review prompts for this repository."
+      },
+      "transport": {
+        "type": "stdio",
+        "command": "python",
+        "args": [
+          "-u",
+          "mcp_server.py"
+        ],
+        "cwd": "."
+      },
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

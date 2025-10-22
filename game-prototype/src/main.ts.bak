@@ -1,0 +1,1262 @@
+import './style.css';
+import {
+  AbstractMesh,
+  ArcRotateCamera,
+  Color3,
+  Engine,
+  HemisphericLight,
+  MeshBuilder,
+  Scene,
+  StandardMaterial,
+  TransformNode,
+  Vector3,
+} from '@babylonjs/core';
+import { PhysicsImpostor } from '@babylonjs/core/Physics/physicsImpostor';
+import { CannonJSPlugin } from '@babylonjs/core/Physics/Plugins/cannonJSPlugin';
+import {
+  AdvancedDynamicTexture,
+  Control,
+  Rectangle,
+  StackPanel,
+  TextBlock,
+} from '@babylonjs/gui';
+import * as CANNON from 'cannon-es';
+
+const TRACKED_KEYS = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyJ', 'KeyK', 'KeyL'] as const;
+type TrackedKey = (typeof TRACKED_KEYS)[number];
+type ActionListener = (key: TrackedKey) => void;
+
+class InputManager {
+  private readonly pressedState = new Map<TrackedKey, boolean>();
+  private actionListener?: ActionListener;
+
+  private readonly handleKeyDown = (event: KeyboardEvent) => {
+    if (!this.isTracked(event.code)) {
+      return;
+    }
+
+    event.preventDefault();
+    const key = event.code as TrackedKey;
+    this.pressedState.set(key, true);
+
+    if (!event.repeat && (key === 'KeyJ' || key === 'KeyK' || key === 'KeyL')) {
+      console.log(this.resolveActionLabel(key));
+      this.actionListener?.(key);
+    }
+  };
+
+  private readonly handleKeyUp = (event: KeyboardEvent) => {
+    if (!this.isTracked(event.code)) {
+      return;
+    }
+
+    event.preventDefault();
+    const key = event.code as TrackedKey;
+    this.pressedState.set(key, false);
+  };
+
+  private readonly handleWindowBlur = () => {
+    this.pressedState.clear();
+  };
+
+  constructor() {
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('blur', this.handleWindowBlur);
+  }
+
+  setActionListener(listener: ActionListener) {
+    this.actionListener = listener;
+  }
+
+  isPressed(key: TrackedKey): boolean {
+    return this.pressedState.get(key) ?? false;
+  }
+
+  private isTracked(code: string): code is TrackedKey {
+    return TRACKED_KEYS.includes(code as TrackedKey);
+  }
+
+  private resolveActionLabel(key: TrackedKey): string {
+    switch (key) {
+      case 'KeyJ':
+        return 'Melee Attack';
+      case 'KeyK':
+        return 'Ranged Attack';
+      case 'KeyL':
+        return 'Dash';
+      default:
+        return key;
+    }
+  }
+}
+
+type HitboxOwner = 'player' | 'enemy';
+
+interface ActiveHitbox {
+  mesh: AbstractMesh;
+  hasHit: boolean;
+  owner: HitboxOwner;
+  damage: number;
+  knockback: number;
+  direction: Vector3;
+}
+
+const HITBOX_LIFETIME_MS = 200;
+const HITBOX_OFFSET = 1.6;
+const HITBOX_SIZE = { width: 1.2, height: 1.4, depth: 1.2 };
+const ENEMY_FLASH_MS = 150;
+const MELEE_COOLDOWN_MS = 500;
+
+type PlayerStatKey =
+  | 'health'
+  | 'maxHealth'
+  | 'moveSpeed'
+  | 'attackSpeed'
+  | 'meleeDamage'
+  | 'rangedDamage'
+  | 'meleeKnockbackForce'
+  | 'rangedKnockbackForce';
+
+class PlayerStats {
+  private readonly base: Record<PlayerStatKey, number>;
+  private readonly bonus: Record<PlayerStatKey, number>;
+  currentHealth: number;
+
+  constructor() {
+    this.base = {
+      health: 10,
+      maxHealth: 10,
+      moveSpeed: 6,
+      attackSpeed: 1,
+      meleeDamage: 1,
+      rangedDamage: 1,
+      meleeKnockbackForce: 1.5,
+      rangedKnockbackForce: 2,
+    };
+    this.bonus = {
+      health: 0,
+      maxHealth: 0,
+      moveSpeed: 0,
+      attackSpeed: 0,
+      meleeDamage: 0,
+      rangedDamage: 0,
+      meleeKnockbackForce: 0,
+      rangedKnockbackForce: 0,
+    };
+    this.currentHealth = this.base.health;
+  }
+
+  getEffectiveStat(stat: PlayerStatKey): number {
+    return this.base[stat] + this.bonus[stat];
+  }
+
+  getBaseStat(stat: PlayerStatKey): number {
+    return this.base[stat];
+  }
+
+  getBonusStat(stat: PlayerStatKey): number {
+    return this.bonus[stat];
+  }
+
+  addBonus(stat: PlayerStatKey, amount: number) {
+    this.bonus[stat] += amount;
+  }
+
+  applyDamage(amount: number) {
+    this.currentHealth = Math.max(0, this.currentHealth - amount);
+  }
+
+  heal(amount: number) {
+    this.currentHealth = Math.min(this.getEffectiveStat('maxHealth'), this.currentHealth + amount);
+  }
+
+  increaseAttack(amount: number) {
+    this.bonus.meleeDamage += amount;
+    this.bonus.rangedDamage += amount;
+  }
+
+  increaseMaxHealth(amount: number) {
+    this.base.maxHealth += amount;
+    this.base.health += amount;
+    this.currentHealth += amount;
+    this.currentHealth = Math.min(this.currentHealth, this.getEffectiveStat('maxHealth'));
+  }
+
+  resetBonuses() {
+    (Object.keys(this.bonus) as PlayerStatKey[]).forEach((key) => {
+      this.bonus[key] = 0;
+    });
+  }
+}
+
+interface ActiveProjectile {
+  mesh: AbstractMesh;
+  velocity: Vector3;
+  spawnTime: number;
+  direction: Vector3;
+  damage: number;
+  knockback: number;
+}
+
+interface ActiveDamageNumber {
+  anchor: TransformNode;
+  text: TextBlock;
+  remainingTime: number;
+  velocity: Vector3;
+}
+
+type Equipment = {
+  name: string;
+  description: string;
+  applyStats(stats: PlayerStats): void;
+};
+
+const createPowerGauntlet = (): Equipment => ({
+  name: 'Power Gauntlet',
+  description: 'Melee damage +2, melee knockback +1.',
+  applyStats: (stats: PlayerStats) => {
+    stats.addBonus('meleeDamage', 2);
+    stats.addBonus('meleeKnockbackForce', 1);
+  },
+});
+
+const createVelocityBoots = (): Equipment => ({
+  name: 'Velocity Boots',
+  description: 'Move speed +2 and attack speed +0.3.',
+  applyStats: (stats: PlayerStats) => {
+    stats.addBonus('moveSpeed', 2);
+    stats.addBonus('attackSpeed', 0.3);
+  },
+});
+
+const createReinforcedPlating = (): Equipment => ({
+  name: 'Reinforced Plating',
+  description: 'Max health +12.',
+  applyStats: (stats: PlayerStats) => {
+    stats.addBonus('maxHealth', 12);
+  },
+});
+
+const createPulseCartridge = (): Equipment => ({
+  name: 'Pulse Cartridge',
+  description: 'Ranged damage +2.5 and knockback +1.2.',
+  applyStats: (stats: PlayerStats) => {
+    stats.addBonus('rangedDamage', 2.5);
+    stats.addBonus('rangedKnockbackForce', 1.2);
+  },
+});
+
+const createTacticianCore = (): Equipment => ({
+  name: 'Tactician Core',
+  description: 'Attack speed +0.5 and move speed +1.',
+  applyStats: (stats: PlayerStats) => {
+    stats.addBonus('attackSpeed', 0.5);
+    stats.addBonus('moveSpeed', 1);
+  },
+});
+
+interface EnemyInstance {
+  mesh: AbstractMesh;
+  physicsImpostor?: PhysicsImpostor;
+  material: StandardMaterial;
+  health: number;
+  maxHealth: number;
+  baseColor: Color3;
+  flashTimeoutId?: number;
+  isPreparingAttack: boolean;
+  attackReadyTime: number;
+  lastAttackTime: number;
+  healthBar?: {
+    container: Rectangle;
+    valueBar: Rectangle;
+  };
+  isKnockedBack: boolean;
+  knockbackEndTime: number;
+  isDying: boolean;
+}
+
+const ENEMY_INITIAL_HEALTH = 3;
+const ENEMY_MOVE_SPEED_UNITS_PER_SECOND = 2.4;
+const ENEMY_ATTACK_RANGE = 1.6;
+const ENEMY_ATTACK_WINDUP_MS = 1000;
+const ENEMY_ATTACK_COOLDOWN_MS = 1500;
+const PROJECTILE_SPEED_UNITS_PER_SECOND = 18;
+const PROJECTILE_LIFETIME_MS = 2000;
+const RANGED_COOLDOWN_MS = 400;
+const DASH_SPEED_UNITS_PER_SECOND = 24;
+const DASH_DURATION_SECONDS = 0.2;
+const DASH_COOLDOWN_MS = 1000;
+const DASH_DECAY_PER_SECOND = 6;
+const ENEMY_ATTACK_DAMAGE = 1;
+const ENEMY_ATTACK_KNOCKBACK = 1.2;
+const ENEMY_HEALTH_BAR_WIDTH = 64;
+const ENEMY_HEALTH_BAR_HEIGHT = 8;
+const DAMAGE_NUMBER_LIFETIME_SECONDS = 0.2;
+const MAX_EQUIPMENT_SLOTS = 6;
+const ENEMY_KNOCKBACK_DURATION_MS = 350;
+const ENEMY_DEATH_DURATION_MS = 200;
+const ENEMY_KNOCKBACK_IMPULSE_SCALE = 4;
+const ENEMY_KNOCKBACK_VERTICAL_SCALE = 1.2;
+
+type GameState = 'COMBAT' | 'REWARD';
+
+class GameManager {
+  currentWave = 0;
+  currentState: GameState = 'COMBAT';
+  private readonly showRewardUI: () => void;
+  private readonly hideRewardUI: () => void;
+  private readonly spawnWave: (count: number) => void;
+
+  constructor(
+    showRewardUI: () => void,
+    hideRewardUI: () => void,
+    spawnWave: (count: number) => void,
+  ) {
+    this.showRewardUI = showRewardUI;
+    this.hideRewardUI = hideRewardUI;
+    this.spawnWave = spawnWave;
+  }
+
+  startGame() {
+    this.startNextCombat();
+  }
+
+  startNextCombat() {
+    this.currentState = 'COMBAT';
+    this.hideRewardUI();
+    this.currentWave += 1;
+    this.spawnWave(this.currentWave);
+  }
+
+  onCombatCleared() {
+    if (this.currentState !== 'COMBAT') {
+      return;
+    }
+    this.currentState = 'REWARD';
+    this.showRewardUI();
+  }
+}
+
+const spawnEnemy = (scene: Scene, position: Vector3): EnemyInstance => {
+  const mesh = MeshBuilder.CreateBox('enemy', { size: 1.5 }, scene);
+  mesh.position = position.clone();
+  const material = new StandardMaterial('enemyMaterial', scene);
+  const baseColor = new Color3(0.8, 0.1, 0.1);
+  material.diffuseColor = baseColor.clone();
+  mesh.material = material;
+  const physicsImpostor = new PhysicsImpostor(
+    mesh,
+    PhysicsImpostor.BoxImpostor,
+    { mass: 2, restitution: 0.05, friction: 0.8 },
+    scene,
+  );
+  physicsImpostor.setLinearVelocity(Vector3.Zero());
+
+  return {
+    mesh,
+    physicsImpostor,
+    material,
+    health: ENEMY_INITIAL_HEALTH,
+    maxHealth: ENEMY_INITIAL_HEALTH,
+    baseColor,
+    isPreparingAttack: false,
+    attackReadyTime: 0,
+    lastAttackTime: 0,
+    isKnockedBack: false,
+    knockbackEndTime: 0,
+    isDying: false,
+  };
+};
+
+const flashEnemy = (enemy: EnemyInstance) => {
+  if (enemy.flashTimeoutId !== undefined) {
+    window.clearTimeout(enemy.flashTimeoutId);
+  }
+  enemy.material.diffuseColor = new Color3(1, 1, 1);
+  enemy.flashTimeoutId = window.setTimeout(() => {
+    enemy.material.diffuseColor = enemy.baseColor.clone();
+    enemy.flashTimeoutId = undefined;
+  }, ENEMY_FLASH_MS);
+};
+
+const disposeEnemy = (enemy: EnemyInstance) => {
+  if (enemy.flashTimeoutId !== undefined) {
+    window.clearTimeout(enemy.flashTimeoutId);
+    enemy.flashTimeoutId = undefined;
+  }
+  if (enemy.healthBar) {
+    enemy.healthBar.container.dispose();
+    enemy.healthBar.valueBar.dispose();
+    enemy.healthBar = undefined;
+  }
+  if (enemy.physicsImpostor) {
+    enemy.physicsImpostor.dispose();
+    enemy.physicsImpostor = undefined;
+  }
+  enemy.mesh.dispose();
+  enemy.material.dispose();
+};
+
+const bootstrapScene = () => {
+  const appRoot = document.querySelector<HTMLDivElement>('#app');
+  if (!appRoot) {
+    throw new Error('Unable to find root app container.');
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.id = 'renderCanvas';
+  appRoot.appendChild(canvas);
+
+  appRoot.style.position = 'relative';
+
+  const uiLayer = document.createElement('div');
+  uiLayer.style.position = 'absolute';
+  uiLayer.style.top = '0';
+  uiLayer.style.left = '0';
+  uiLayer.style.width = '100%';
+  uiLayer.style.height = '100%';
+  uiLayer.style.display = 'none';
+  uiLayer.style.alignItems = 'center';
+  uiLayer.style.justifyContent = 'center';
+  uiLayer.style.flexDirection = 'column';
+  uiLayer.style.gap = '1rem';
+  uiLayer.style.backgroundColor = 'rgba(0, 0, 0, 0.4)';
+
+  const rewardTitle = document.createElement('div');
+  rewardTitle.textContent = 'Victory! Choose an equipment upgrade:';
+  rewardTitle.style.fontSize = '1.4rem';
+  rewardTitle.style.color = '#fff';
+  rewardTitle.style.textAlign = 'center';
+  rewardTitle.style.pointerEvents = 'auto';
+
+  const rewardButtonsContainer = document.createElement('div');
+  rewardButtonsContainer.style.display = 'flex';
+  rewardButtonsContainer.style.flexDirection = 'column';
+  rewardButtonsContainer.style.gap = '0.75rem';
+  rewardButtonsContainer.style.pointerEvents = 'auto';
+  rewardButtonsContainer.style.alignItems = 'stretch';
+  rewardButtonsContainer.style.width = '420px';
+
+  uiLayer.appendChild(rewardTitle);
+  uiLayer.appendChild(rewardButtonsContainer);
+  appRoot.appendChild(uiLayer);
+
+  const setRewardVisible = (visible: boolean) => {
+    uiLayer.style.display = visible ? 'flex' : 'none';
+    uiLayer.style.pointerEvents = visible ? 'auto' : 'none';
+  };
+
+  const engine = new Engine(canvas, true);
+  const scene = new Scene(engine);
+  scene.enablePhysics(new Vector3(0, -9.81, 0), new CannonJSPlugin(true, 10, CANNON));
+  const uiTexture = AdvancedDynamicTexture.CreateFullscreenUI('game-ui', true, scene);
+
+  const light = new HemisphericLight('hemisphericLight', new Vector3(0, 1, 0), scene);
+  light.intensity = 0.9;
+
+  const ground = MeshBuilder.CreatePlane('ground', { size: 30 }, scene);
+  ground.rotation.x = Math.PI / 2;
+  const groundMaterial = new StandardMaterial('groundMaterial', scene);
+  groundMaterial.diffuseColor = new Color3(0.4, 0.4, 0.4);
+  ground.material = groundMaterial;
+  ground.physicsImpostor = new PhysicsImpostor(
+    ground,
+    PhysicsImpostor.MeshImpostor,
+    { mass: 0, restitution: 0.1, friction: 1 },
+    scene,
+  );
+
+  const player = MeshBuilder.CreateCapsule(
+    'player',
+    { height: 2, radius: 0.5, subdivisions: 6 },
+    scene,
+  );
+  player.position = new Vector3(0, 1, 0);
+  const playerMaterial = new StandardMaterial('playerMaterial', scene);
+  playerMaterial.diffuseColor = new Color3(0.2, 0.8, 0.3);
+  player.material = playerMaterial;
+
+  const camera = new ArcRotateCamera(
+    'camera',
+    -Math.PI / 4,
+    Math.PI / 3,
+    16,
+    player.position,
+    scene,
+  );
+  camera.lowerAlphaLimit = camera.upperAlphaLimit = camera.alpha;
+  camera.lowerBetaLimit = camera.upperBetaLimit = camera.beta;
+  camera.lowerRadiusLimit = camera.upperRadiusLimit = camera.radius;
+  camera.lockedTarget = player;
+  camera.attachControl(canvas, false);
+  camera.inputs.clear();
+
+  const inputManager = new InputManager();
+  const playerStats = new PlayerStats();
+  const activeHitboxes: ActiveHitbox[] = [];
+  const activeProjectiles: ActiveProjectile[] = [];
+  const activeDamageNumbers: ActiveDamageNumber[] = [];
+  let lastFacingDirection = new Vector3(0, 0, 1);
+  let lastMeleeAttackTime = 0;
+  let lastRangedAttackTime = 0;
+  let lastDashTriggerTime = -Infinity;
+  let dashVelocity = new Vector3(0, 0, 0);
+  let dashTimeRemainingSeconds = 0;
+  const enemies: EnemyInstance[] = [];
+  const equippedItems: Equipment[] = [];
+  const equipmentFactories: Array<() => Equipment> = [
+    createPowerGauntlet,
+    createVelocityBoots,
+    createReinforcedPlating,
+    createPulseCartridge,
+    createTacticianCore,
+  ];
+  let gameManager: GameManager;
+
+  const spawnEnemyWave = (count: number) => {
+    const horizontalSpacing = 4;
+    for (let index = 0; index < count; index += 1) {
+      const offset = (index - (count - 1) / 2) * horizontalSpacing;
+      const position = new Vector3(offset, 0.75, 8 + Math.random() * 2);
+      const enemy = spawnEnemy(scene, position);
+      createEnemyHealthBar(enemy);
+      updateEnemyHealthBar(enemy);
+      enemies.push(enemy);
+    }
+  };
+
+  const playerHudPanel = new StackPanel('playerHudPanel');
+  playerHudPanel.isVertical = true;
+  playerHudPanel.width = '240px';
+  playerHudPanel.horizontalAlignment = Control.HORIZONTAL_ALIGNMENT_LEFT;
+  playerHudPanel.verticalAlignment = Control.VERTICAL_ALIGNMENT_BOTTOM;
+  playerHudPanel.paddingLeft = 20;
+  playerHudPanel.paddingBottom = 20;
+  playerHudPanel.spacing = 4;
+  playerHudPanel.background = 'rgba(0, 0, 0, 0.35)';
+  playerHudPanel.color = 'white';
+
+  const hudTitle = new TextBlock('playerHudTitle', 'Player Stats');
+  hudTitle.height = '28px';
+  hudTitle.color = '#FFFFFF';
+  hudTitle.fontSize = 20;
+  hudTitle.textHorizontalAlignment = Control.HORIZONTAL_ALIGNMENT_LEFT;
+  playerHudPanel.addControl(hudTitle);
+
+  const playerHealthText = new TextBlock('playerHealthText');
+  playerHealthText.color = '#FFFFFF';
+  playerHealthText.fontSize = 18;
+  playerHealthText.height = '24px';
+  playerHealthText.textHorizontalAlignment = Control.HORIZONTAL_ALIGNMENT_LEFT;
+  playerHudPanel.addControl(playerHealthText);
+
+  const playerStatDisplayOrder: Array<{ key: PlayerStatKey; label: string }> = [
+    { key: 'moveSpeed', label: 'Move Speed' },
+    { key: 'attackSpeed', label: 'Attack Speed' },
+    { key: 'meleeDamage', label: 'Melee Damage' },
+    { key: 'rangedDamage', label: 'Ranged Damage' },
+    { key: 'meleeKnockbackForce', label: 'Melee Knockback' },
+    { key: 'rangedKnockbackForce', label: 'Ranged Knockback' },
+  ];
+
+  const playerStatTextBlocks = new Map<PlayerStatKey, TextBlock>();
+
+  playerStatDisplayOrder.forEach(({ key, label }) => {
+    const textBlock = new TextBlock(`playerStat-${key}`);
+    textBlock.color = '#FFFFFF';
+    textBlock.fontSize = 16;
+    textBlock.height = '22px';
+    textBlock.textHorizontalAlignment = Control.HORIZONTAL_ALIGNMENT_LEFT;
+    textBlock.text = `${label}: 0`;
+    playerHudPanel.addControl(textBlock);
+    playerStatTextBlocks.set(key, textBlock);
+  });
+
+  uiTexture.addControl(playerHudPanel);
+
+  const updatePlayerHud = () => {
+    const maxHealth = playerStats.getEffectiveStat('maxHealth');
+    playerHealthText.text = `Health: ${Math.round(playerStats.currentHealth)}/${Math.round(maxHealth)}`;
+
+    playerStatDisplayOrder.forEach(({ key, label }) => {
+      const textBlock = playerStatTextBlocks.get(key);
+      if (!textBlock) {
+        return;
+      }
+      const base = playerStats.getBaseStat(key);
+      const bonus = playerStats.getBonusStat(key);
+      const bonusDisplay = bonus !== 0 ? ` (+${bonus.toFixed(2)})` : '';
+      textBlock.text = `${label}: ${base.toFixed(2)}${bonusDisplay}`;
+    });
+  };
+
+  updatePlayerHud();
+
+  const equipmentPanel = new StackPanel('equipmentPanel');
+  equipmentPanel.isVertical = true;
+  equipmentPanel.width = '200px';
+  equipmentPanel.horizontalAlignment = Control.HORIZONTAL_ALIGNMENT_RIGHT;
+  equipmentPanel.verticalAlignment = Control.VERTICAL_ALIGNMENT_BOTTOM;
+  equipmentPanel.paddingRight = 20;
+  equipmentPanel.paddingBottom = 20;
+  equipmentPanel.spacing = 6;
+
+  const equipmentTitle = new TextBlock('equipmentTitle', 'Equipment');
+  equipmentTitle.color = '#FFFFFF';
+  equipmentTitle.fontSize = 20;
+  equipmentTitle.height = '28px';
+  equipmentTitle.textHorizontalAlignment = Control.HORIZONTAL_ALIGNMENT_RIGHT;
+  equipmentPanel.addControl(equipmentTitle);
+
+  const equipmentSlotLabels: TextBlock[] = [];
+
+  for (let slotIndex = 0; slotIndex < 6; slotIndex += 1) {
+    const slotContainer = new Rectangle(`equipmentSlot-${slotIndex}`);
+    slotContainer.width = '180px';
+    slotContainer.height = '28px';
+    slotContainer.thickness = 1;
+    slotContainer.color = '#FFFFFF';
+    slotContainer.background = 'rgba(0, 0, 0, 0.35)';
+    slotContainer.horizontalAlignment = Control.HORIZONTAL_ALIGNMENT_RIGHT;
+
+    const slotLabel = new TextBlock(`equipmentSlotLabel-${slotIndex}`, 'Empty');
+    slotLabel.color = '#FFFFFF';
+    slotLabel.fontSize = 16;
+    slotLabel.textHorizontalAlignment = Control.HORIZONTAL_ALIGNMENT_CENTER;
+    slotContainer.addControl(slotLabel);
+    equipmentPanel.addControl(slotContainer);
+    equipmentSlotLabels.push(slotLabel);
+  }
+
+  uiTexture.addControl(equipmentPanel);
+
+  const setEquipmentSlotText = (slotIndex: number, text: string) => {
+    const slotLabel = equipmentSlotLabels[slotIndex];
+    if (slotLabel) {
+      slotLabel.text = text;
+    }
+  };
+
+  const refreshEquipmentSlots = () => {
+    for (let slotIndex = 0; slotIndex < MAX_EQUIPMENT_SLOTS; slotIndex += 1) {
+      const item = equippedItems[slotIndex];
+      setEquipmentSlotText(slotIndex, item ? item.name : 'Empty');
+    }
+  };
+
+  const recalculatePlayerBonuses = () => {
+    playerStats.resetBonuses();
+    equippedItems.forEach((equipment) => equipment.applyStats(playerStats));
+    playerStats.currentHealth = Math.min(
+      playerStats.currentHealth,
+      playerStats.getEffectiveStat('maxHealth'),
+    );
+    updatePlayerHud();
+  };
+
+  const clearRewardOptions = () => {
+    rewardButtonsContainer.innerHTML = '';
+  };
+
+  const createEquipmentCard = (
+    equipment: Equipment,
+    buttonLabel?: string,
+    onSelect?: () => void,
+  ) => {
+    const card = document.createElement('div');
+    card.style.display = 'flex';
+    card.style.flexDirection = 'column';
+    card.style.gap = '0.5rem';
+    card.style.padding = '1rem';
+    card.style.background = 'rgba(15, 15, 20, 0.9)';
+    card.style.border = '1px solid rgba(255, 255, 255, 0.3)';
+    card.style.borderRadius = '8px';
+    card.style.color = '#ffffff';
+
+    const nameElement = document.createElement('div');
+    nameElement.textContent = equipment.name;
+    nameElement.style.fontSize = '1.1rem';
+    nameElement.style.fontWeight = 'bold';
+
+    const descriptionElement = document.createElement('div');
+    descriptionElement.textContent = equipment.description;
+    descriptionElement.style.fontSize = '0.95rem';
+    descriptionElement.style.opacity = '0.85';
+
+    card.appendChild(nameElement);
+    card.appendChild(descriptionElement);
+
+    if (buttonLabel && onSelect) {
+      const actionButton = document.createElement('button');
+      actionButton.textContent = buttonLabel;
+      actionButton.style.alignSelf = 'flex-end';
+      actionButton.style.padding = '0.5rem 1rem';
+      actionButton.style.cursor = 'pointer';
+      actionButton.addEventListener('click', () => onSelect());
+      card.appendChild(actionButton);
+    }
+
+    return card;
+  };
+
+  const equipItem = (equipment: Equipment, slotIndex?: number) => {
+    if (slotIndex !== undefined) {
+      equippedItems[slotIndex] = equipment;
+    } else if (equippedItems.length < MAX_EQUIPMENT_SLOTS) {
+      equippedItems.push(equipment);
+    }
+    refreshEquipmentSlots();
+    recalculatePlayerBonuses();
+  };
+
+  const pickEquipmentOptions = (count: number): Equipment[] => {
+    const factories = [...equipmentFactories];
+    for (let i = factories.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [factories[i], factories[j]] = [factories[j], factories[i]];
+    }
+    return factories.slice(0, Math.min(count, factories.length)).map((factory) => factory());
+  };
+
+  const renderReplacementPrompt = (incoming: Equipment) => {
+    rewardTitle.textContent = `Inventory full. Replace an item to equip ${incoming.name}.`;
+    clearRewardOptions();
+
+    const incomingCard = createEquipmentCard(incoming);
+    rewardButtonsContainer.appendChild(incomingCard);
+
+    const instruction = document.createElement('div');
+    instruction.textContent = 'Select an equipped item below to replace:';
+    instruction.style.color = '#ffffff';
+    instruction.style.textAlign = 'center';
+    instruction.style.padding = '0.5rem 0';
+    rewardButtonsContainer.appendChild(instruction);
+
+    equippedItems.forEach((item, index) => {
+      const card = createEquipmentCard(
+        item,
+        `Replace Slot ${index + 1}`,
+        () => {
+          equipItem(incoming, index);
+          completeRewardSelection();
+        },
+      );
+      rewardButtonsContainer.appendChild(card);
+    });
+  };
+
+  const renderEquipmentChoices = (options: Equipment[]) => {
+    rewardTitle.textContent = 'Victory! Choose an equipment upgrade:';
+    clearRewardOptions();
+    options.forEach((option) => {
+      const card = createEquipmentCard(option, 'Equip', () => handleEquipmentSelection(option));
+      rewardButtonsContainer.appendChild(card);
+    });
+  };
+
+  const handleEquipmentSelection = (equipment: Equipment) => {
+    if (equippedItems.length < MAX_EQUIPMENT_SLOTS) {
+      equipItem(equipment);
+      completeRewardSelection();
+    } else {
+      renderReplacementPrompt(equipment);
+    }
+  };
+
+  const presentEquipmentChoices = () => {
+    const options = pickEquipmentOptions(3);
+    renderEquipmentChoices(options);
+  };
+
+  const showRewardOverlay = () => {
+    setRewardVisible(true);
+    presentEquipmentChoices();
+  };
+
+  const hideRewardOverlay = () => {
+    setRewardVisible(false);
+    clearRewardOptions();
+    rewardTitle.textContent = 'Victory! Choose an equipment upgrade:';
+  };
+
+  const completeRewardSelection = () => {
+    hideRewardOverlay();
+    if (gameManager) {
+      gameManager.startNextCombat();
+    }
+  };
+
+  refreshEquipmentSlots();
+  recalculatePlayerBonuses();
+  gameManager = new GameManager(showRewardOverlay, hideRewardOverlay, spawnEnemyWave);
+  gameManager.startGame();
+
+  const createMeleeHitbox = () => {
+    const facing =
+      lastFacingDirection.lengthSquared() > 0
+        ? lastFacingDirection.normalizeToNew()
+        : new Vector3(0, 0, 1);
+    const spawnPosition = player.position.clone();
+    spawnPosition.addInPlace(facing.scale(HITBOX_OFFSET));
+    spawnPosition.y = 1;
+
+    const hitbox = MeshBuilder.CreateBox('playerMeleeHitbox', HITBOX_SIZE, scene);
+    hitbox.position = spawnPosition;
+    hitbox.isPickable = false;
+
+    const hitboxMaterial = new StandardMaterial('playerHitboxMaterial', scene);
+    hitboxMaterial.diffuseColor = new Color3(1, 1, 0);
+    hitboxMaterial.emissiveColor = new Color3(1, 1, 0);
+    hitboxMaterial.alpha = 0.35;
+    hitboxMaterial.wireframe = true;
+    hitbox.material = hitboxMaterial;
+
+    const damage = playerStats.getEffectiveStat('meleeDamage');
+    const knockback = playerStats.getEffectiveStat('meleeKnockbackForce');
+
+    activeHitboxes.push({
+      mesh: hitbox,
+      hasHit: false,
+      owner: 'player',
+      damage,
+      knockback,
+      direction: facing.clone(),
+    });
+
+    window.setTimeout(() => {
+      hitbox.dispose();
+    }, HITBOX_LIFETIME_MS);
+  };
+
+  const createEnemyAttackHitbox = (enemy: EnemyInstance, direction: Vector3) => {
+    const spawnPosition = enemy.mesh.position.clone();
+    spawnPosition.addInPlace(direction.scale(HITBOX_OFFSET));
+    spawnPosition.y = enemy.mesh.position.y;
+
+    const hitbox = MeshBuilder.CreateBox('enemyAttackHitbox', HITBOX_SIZE, scene);
+    hitbox.position = spawnPosition;
+    hitbox.isPickable = false;
+
+    const hitboxMaterial = new StandardMaterial('enemyHitboxMaterial', scene);
+    hitboxMaterial.diffuseColor = new Color3(1, 1, 0);
+    hitboxMaterial.emissiveColor = new Color3(1, 1, 0);
+    hitboxMaterial.alpha = 0.35;
+    hitboxMaterial.wireframe = true;
+    hitbox.material = hitboxMaterial;
+
+    activeHitboxes.push({
+      mesh: hitbox,
+      hasHit: false,
+      owner: 'enemy',
+      damage: ENEMY_ATTACK_DAMAGE,
+      knockback: ENEMY_ATTACK_KNOCKBACK,
+      direction: direction.clone(),
+    });
+
+    window.setTimeout(() => {
+      hitbox.dispose();
+    }, HITBOX_LIFETIME_MS);
+  };
+
+  const createRangedProjectile = () => {
+    const facing =
+      lastFacingDirection.lengthSquared() > 0
+        ? lastFacingDirection.normalizeToNew()
+        : new Vector3(0, 0, 1);
+
+    const spawnPosition = player.position.clone();
+    spawnPosition.addInPlace(facing.scale(1.2));
+    spawnPosition.y = 1;
+
+    const projectile = MeshBuilder.CreateBox('playerProjectile', { size: 0.35 }, scene);
+    projectile.position = spawnPosition;
+    projectile.isPickable = false;
+
+    const projectileMaterial = new StandardMaterial('playerProjectileMaterial', scene);
+    projectileMaterial.diffuseColor = new Color3(1, 1, 1);
+    projectileMaterial.emissiveColor = new Color3(0.8, 0.8, 0.8);
+    projectile.material = projectileMaterial;
+
+    const damage = playerStats.getEffectiveStat('rangedDamage');
+    const knockback = playerStats.getEffectiveStat('rangedKnockbackForce');
+
+    activeProjectiles.push({
+      mesh: projectile,
+      velocity: facing.scale(PROJECTILE_SPEED_UNITS_PER_SECOND),
+      spawnTime: performance.now(),
+      direction: facing.clone(),
+      damage,
+      knockback,
+    });
+  };
+
+  const performDash = () => {
+    const facing =
+      lastFacingDirection.lengthSquared() > 0
+        ? lastFacingDirection.normalizeToNew()
+        : new Vector3(0, 0, 1);
+
+    dashVelocity = facing.scale(DASH_SPEED_UNITS_PER_SECOND);
+    dashTimeRemainingSeconds = DASH_DURATION_SECONDS;
+  };
+
+  const createEnemyHealthBar = (enemy: EnemyInstance) => {
+    const container = new Rectangle(`enemyHealth-${enemy.mesh.uniqueId}`);
+    container.width = `${ENEMY_HEALTH_BAR_WIDTH}px`;
+    container.height = `${ENEMY_HEALTH_BAR_HEIGHT}px`;
+    container.thickness = 0;
+    container.background = 'rgba(0, 0, 0, 0.6)';
+    container.linkWithMesh(enemy.mesh);
+    container.linkOffsetY = -80;
+    container.zIndex = 10;
+
+    const valueBar = new Rectangle(`enemyHealthValue-${enemy.mesh.uniqueId}`);
+    valueBar.height = '100%';
+    valueBar.width = `${ENEMY_HEALTH_BAR_WIDTH}px`;
+    valueBar.thickness = 0;
+    valueBar.background = '#f44336';
+    valueBar.horizontalAlignment = Control.HORIZONTAL_ALIGNMENT_LEFT;
+
+    container.addControl(valueBar);
+    uiTexture.addControl(container);
+
+    enemy.healthBar = { container, valueBar };
+  };
+
+  const updateEnemyHealthBar = (enemy: EnemyInstance) => {
+    if (!enemy.healthBar) {
+      return;
+    }
+    const ratio = Math.max(0, Math.min(1, enemy.health / enemy.maxHealth));
+    enemy.healthBar.valueBar.width = `${ENEMY_HEALTH_BAR_WIDTH * ratio}px`;
+  };
+
+  const showDamageNumber = (damageValue: number, worldPosition: Vector3) => {
+    const anchor = new TransformNode(`damageAnchor-${performance.now()}`, scene);
+    anchor.position = worldPosition;
+
+    const text = new TextBlock();
+    text.text = `${Math.round(damageValue)}`;
+    text.color = '#FFFFFF';
+    text.outlineColor = '#000000';
+    text.outlineWidth = 4;
+    text.fontSize = 26;
+    text.alpha = 1;
+    text.textHorizontalAlignment = Control.HORIZONTAL_ALIGNMENT_CENTER;
+    text.textVerticalAlignment = Control.VERTICAL_ALIGNMENT_CENTER;
+
+    uiTexture.addControl(text);
+    text.linkWithMesh(anchor);
+
+    const upwardVelocity = playerStats.getEffectiveStat('moveSpeed') * 0.6;
+    activeDamageNumbers.push({
+      anchor,
+      text,
+      remainingTime: DAMAGE_NUMBER_LIFETIME_SECONDS,
+      velocity: new Vector3((Math.random() - 0.5) * 1.5, upwardVelocity, 0),
+    });
+  };
+
+  const applyKnockbackToEnemy = (enemy: EnemyInstance, direction: Vector3, strength: number) => {
+    const physics = enemy.physicsImpostor;
+    if (!physics) {
+      return;
+    }
+
+    const normalizedDirection =
+      direction.lengthSquared() > 0 ? direction.normalizeToNew() : new Vector3(0, 0, 1);
+    const impulse = normalizedDirection.scale(strength * ENEMY_KNOCKBACK_IMPULSE_SCALE);
+    impulse.y += strength * ENEMY_KNOCKBACK_VERTICAL_SCALE;
+    physics.setLinearVelocity(Vector3.Zero());
+    physics.applyImpulse(impulse, enemy.mesh.getAbsolutePosition());
+    enemy.isKnockedBack = true;
+    enemy.knockbackEndTime = performance.now() + ENEMY_KNOCKBACK_DURATION_MS;
+    enemy.isPreparingAttack = false;
+  };
+
+  const scheduleEnemyDeath = (enemy: EnemyInstance) => {
+    if (enemy.isDying) {
+      return;
+    }
+    enemy.isDying = true;
+    updateEnemyHealthBar(enemy);
+    enemy.physicsImpostor?.setLinearVelocity(Vector3.Zero());
+    enemy.physicsImpostor?.setMass(0);
+    enemy.material.diffuseColor = new Color3(1, 1, 1);
+    enemy.material.emissiveColor = new Color3(1, 1, 1);
+
+    window.setTimeout(() => {
+      enemy.material.diffuseColor = enemy.baseColor.clone();
+      enemy.material.emissiveColor = Color3.Black();
+      disposeEnemy(enemy);
+      const index = enemies.indexOf(enemy);
+      if (index !== -1) {
+        enemies.splice(index, 1);
+      }
+    }, ENEMY_DEATH_DURATION_MS);
+  };
+
+  inputManager.setActionListener((key) => {
+    const now = performance.now();
+
+    if (key === 'KeyJ') {
+      const attackSpeed = Math.max(0.1, playerStats.getEffectiveStat('attackSpeed'));
+      const meleeCooldownMs = MELEE_COOLDOWN_MS / attackSpeed;
+      if (now - lastMeleeAttackTime < meleeCooldownMs) {
+        return;
+      }
+      lastMeleeAttackTime = now;
+      createMeleeHitbox();
+    } else if (key === 'KeyK') {
+      const attackSpeed = Math.max(0.1, playerStats.getEffectiveStat('attackSpeed'));
+      const rangedCooldownMs = RANGED_COOLDOWN_MS / attackSpeed;
+      if (now - lastRangedAttackTime < rangedCooldownMs) {
+        return;
+      }
+      lastRangedAttackTime = now;
+      createRangedProjectile();
+    } else if (key === 'KeyL') {
+      if (now - lastDashTriggerTime < DASH_COOLDOWN_MS) {
+        return;
+      }
+      lastDashTriggerTime = now;
+      performDash();
+    }
+  });
+
+  scene.onBeforeRenderObservable.add(() => {
+    const deltaSeconds = engine.getDeltaTime() / 1000;
+    const direction = new Vector3(
+      (inputManager.isPressed('KeyD') ? 1 : 0) - (inputManager.isPressed('KeyA') ? 1 : 0),
+      0,
+      (inputManager.isPressed('KeyW') ? 1 : 0) - (inputManager.isPressed('KeyS') ? 1 : 0),
+    );
+
+    const moveSpeed = playerStats.getEffectiveStat('moveSpeed');
+
+    if (!direction.equals(Vector3.Zero())) {
+      direction.normalize();
+      lastFacingDirection.copyFrom(direction);
+      const displacement = direction.scale(moveSpeed * deltaSeconds);
+      player.position.addInPlace(displacement);
+    }
+
+    if (dashTimeRemainingSeconds > 0) {
+      player.position.addInPlace(dashVelocity.scale(deltaSeconds));
+      dashTimeRemainingSeconds = Math.max(0, dashTimeRemainingSeconds - deltaSeconds);
+      const decayFactor = Math.max(0, 1 - DASH_DECAY_PER_SECOND * deltaSeconds);
+      dashVelocity.scaleInPlace(decayFactor);
+    } else if (!dashVelocity.equals(Vector3.Zero())) {
+      dashVelocity.scaleInPlace(0);
+    }
+
+    player.position.y = 1;
+
+    updatePlayerHud();
+
+    const now = performance.now();
+
+    for (let projectileIndex = activeProjectiles.length - 1; projectileIndex >= 0; projectileIndex--) {
+      const projectile = activeProjectiles[projectileIndex];
+      if (projectile.mesh.isDisposed()) {
+        activeProjectiles.splice(projectileIndex, 1);
+        continue;
+      }
+
+      projectile.mesh.position.addInPlace(projectile.velocity.scale(deltaSeconds));
+
+      if (now - projectile.spawnTime > PROJECTILE_LIFETIME_MS) {
+        projectile.mesh.dispose();
+        activeProjectiles.splice(projectileIndex, 1);
+        continue;
+      }
+
+      let hasCollided = false;
+      for (let enemyIndex = enemies.length - 1; enemyIndex >= 0; enemyIndex--) {
+        const enemyInstance = enemies[enemyIndex];
+        if (enemyInstance.mesh.isDisposed()) {
+          enemies.splice(enemyIndex, 1);
+          continue;
+        }
+
+        if (projectile.mesh.intersectsMesh(enemyInstance.mesh, false)) {
+          hasCollided = true;
+          enemyInstance.health -= projectile.damage;
+          updateEnemyHealthBar(enemyInstance);
+          applyKnockbackToEnemy(enemyInstance, projectile.direction, projectile.knockback);
+          flashEnemy(enemyInstance);
+          const damagePosition = enemyInstance.mesh.position.clone();
+          damagePosition.y += 1.6;
+          showDamageNumber(projectile.damage, damagePosition);
+          projectile.mesh.dispose();
+
+          if (enemyInstance.health <= 0) {
+            scheduleEnemyDeath(enemyInstance);
+          }
+
+          break;
+        }
+      }
+
+      if (hasCollided) {
+        activeProjectiles.splice(projectileIndex, 1);
+      }
+    }
+
+    for (let damageIndex = activeDamageNumbers.length - 1; damageIndex >= 0; damageIndex--) {
+      const damageNumber = activeDamageNumbers[damageIndex];
+      damageNumber.anchor.position.addInPlace(damageNumber.velocity.scale(deltaSeconds));
+      damageNumber.velocity.y -= playerStats.getEffectiveStat('moveSpeed') * deltaSeconds * 3;
+      damageNumber.remainingTime -= deltaSeconds;
+
+      const lifeRatio = Math.max(
+        0,
+        Math.min(1, damageNumber.remainingTime / DAMAGE_NUMBER_LIFETIME_SECONDS),
+      );
+      damageNumber.text.alpha = lifeRatio;
+      damageNumber.text.fontSize = Math.max(12, Math.floor(28 * lifeRatio));
+
+      if (damageNumber.remainingTime <= 0) {
+        damageNumber.text.dispose();
+        damageNumber.anchor.dispose();
+        activeDamageNumbers.splice(damageIndex, 1);
+      }
+    }
+
+    for (let enemyIndex = enemies.length - 1; enemyIndex >= 0; enemyIndex--) {
+      const enemyInstance = enemies[enemyIndex];
+      if (enemyInstance.mesh.isDisposed()) {
+        enemies.splice(enemyIndex, 1);
+        continue;
+      }
+
+      const physics = enemyInstance.physicsImpostor;
+
+      if (enemyInstance.health <= 0) {
+        scheduleEnemyDeath(enemyInstance);
+        continue;
+      }
+
+      if (enemyInstance.isDying) {
+        physics?.setLinearVelocity(Vector3.Zero());
+        continue;
+      }
+
+      if (enemyInstance.isKnockedBack) {
+        if (now >= enemyInstance.knockbackEndTime) {
+          enemyInstance.isKnockedBack = false;
+          const currentVelocity = physics?.getLinearVelocity() ?? Vector3.Zero();
+          physics?.setLinearVelocity(new Vector3(0, currentVelocity.y, 0));
+        } else {
+          continue;
+        }
+      }
+
+      const toPlayer = player.position.subtract(enemyInstance.mesh.position);
+      const distanceToPlayer = toPlayer.length();
+      const directionToPlayer =
+        distanceToPlayer > 0 ? toPlayer.normalizeToNew() : new Vector3(0, 0, 1);
+
+      const currentVelocity = physics?.getLinearVelocity() ?? Vector3.Zero();
+
+      if (distanceToPlayer > ENEMY_ATTACK_RANGE) {
+        if (physics) {
+          const chaseVelocity = directionToPlayer.scale(ENEMY_MOVE_SPEED_UNITS_PER_SECOND);
+          physics.setLinearVelocity(new Vector3(chaseVelocity.x, currentVelocity.y, chaseVelocity.z));
+        } else {
+          enemyInstance.mesh.position.addInPlace(
+            directionToPlayer.scale(ENEMY_MOVE_SPEED_UNITS_PER_SECOND * deltaSeconds),
+          );
+        }
+        enemyInstance.isPreparingAttack = false;
+      } else {
+        if (physics) {
+          physics.setLinearVelocity(new Vector3(0, currentVelocity.y, 0));
+        }
+        if (
+          !enemyInstance.isPreparingAttack &&
+          now - enemyInstance.lastAttackTime >= ENEMY_ATTACK_COOLDOWN_MS
+        ) {
+          enemyInstance.isPreparingAttack = true;
+          enemyInstance.attackReadyTime = now + ENEMY_ATTACK_WINDUP_MS;
+        }
+
+        if (enemyInstance.isPreparingAttack && now >= enemyInstance.attackReadyTime) {
+          enemyInstance.isPreparingAttack = false;
+          enemyInstance.lastAttackTime = now;
+
+          const attackDirectionVector = player.position.subtract(enemyInstance.mesh.position);
+          const attackDirection =
+            attackDirectionVector.lengthSquared() > 0
+              ? attackDirectionVector.normalizeToNew()
+              : new Vector3(0, 0, 1);
+
+          createEnemyAttackHitbox(enemyInstance, attackDirection);
+        }
+      }
+    }
+
+    for (let index = activeHitboxes.length - 1; index >= 0; index--) {
+      const hitbox = activeHitboxes[index];
+      if (hitbox.mesh.isDisposed()) {
+        activeHitboxes.splice(index, 1);
+        continue;
+      }
+
+      if (hitbox.owner === 'player') {
+        if (hitbox.hasHit) {
+          continue;
+        }
+
+        for (let enemyIndex = enemies.length - 1; enemyIndex >= 0; enemyIndex--) {
+          const enemyInstance = enemies[enemyIndex];
+          if (enemyInstance.mesh.isDisposed()) {
+            enemies.splice(enemyIndex, 1);
+            continue;
+          }
+
+          if (hitbox.mesh.intersectsMesh(enemyInstance.mesh, false)) {
+            hitbox.hasHit = true;
+            console.log('HIT!');
+            flashEnemy(enemyInstance);
+            enemyInstance.health -= hitbox.damage;
+            updateEnemyHealthBar(enemyInstance);
+            applyKnockbackToEnemy(enemyInstance, hitbox.direction, hitbox.knockback);
+            const damagePosition = enemyInstance.mesh.position.clone();
+            damagePosition.y += 1.6;
+            showDamageNumber(hitbox.damage, damagePosition);
+
+            if (enemyInstance.health <= 0) {
+              scheduleEnemyDeath(enemyInstance);
+            }
+
+            break;
+          }
+        }
+      } else if (!hitbox.hasHit && hitbox.mesh.intersectsMesh(player, false)) {
+        hitbox.hasHit = true;
+        playerStats.applyDamage(hitbox.damage);
+        player.position.addInPlace(hitbox.direction.scale(hitbox.knockback * 0.5));
+        console.log(
+          `PLAYER HIT! HP: ${playerStats.currentHealth}/${playerStats.getEffectiveStat('maxHealth')}`,
+        );
+      }
+    }
+
+    if (gameManager.currentState === 'COMBAT' && enemies.length === 0) {
+      gameManager.onCombatCleared();
+    }
+  });
+
+  engine.runRenderLoop(() => {
+    scene.render();
+  });
+
+  window.addEventListener('resize', () => {
+    engine.resize();
+  });
+};
+
+bootstrapScene();
+
